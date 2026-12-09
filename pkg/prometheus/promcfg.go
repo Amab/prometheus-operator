@@ -59,6 +59,13 @@ const (
 	defaultReplicaExternalLabelName      = "prometheus_replica"
 	defaultTopologyZoneExternalLabelName = "zone"
 
+	// NOTE: the CEL validation rule of QueueConfig hardcodes the shard values,
+	// so changing them requires updating the rule too.
+	defaultQueueMinShards  = 1
+	defaultQueueMaxShards  = 50
+	defaultQueueMinBackoff = "30ms"
+	defaultQueueMaxBackoff = "5s"
+
 	hashLabelNameForSharding          = "__tmp_hash"
 	hashLabelNameForDisablingSharding = "__tmp_disable_sharding"
 
@@ -1448,7 +1455,14 @@ func (cg *ConfigGenerator) buildProbeHandler(probePath string) corev1.ProbeHandl
 			Host:   "localhost:9090",
 			Path:   probePath,
 		}
-		handler.Exec = operator.ExecAction(probeURL.String())
+		// promtool check healthy|ready exists since Prometheus 2.44.0 and is
+		// available in distroless images that lack curl/wget. Older versions and
+		// the config-reloader keep the shell-based ExecAction.
+		if cg.WithMinimumVersion("2.44.0").IsCompatible() {
+			handler.Exec = operator.PromtoolExecAction(probeURL.String())
+		} else {
+			handler.Exec = operator.ExecAction(probeURL.String())
+		}
 
 		return handler
 	}
@@ -2449,8 +2463,8 @@ func generateRelabelConfig(rc []monitoringv1.RelabelConfig) []yaml.MapSlice {
 			relabeling = append(relabeling, yaml.MapItem{Key: "target_label", Value: c.TargetLabel})
 		}
 
-		if c.Regex != "" {
-			relabeling = append(relabeling, yaml.MapItem{Key: "regex", Value: c.Regex})
+		if c.Regex != nil {
+			relabeling = append(relabeling, yaml.MapItem{Key: "regex", Value: *c.Regex})
 		}
 
 		if c.Modulus != 0 {
@@ -2981,8 +2995,8 @@ func (cg *ConfigGenerator) generateRemoteWriteConfig(spec monitoringv1.RemoteWri
 			relabeling = append(relabeling, yaml.MapItem{Key: "target_label", Value: c.TargetLabel})
 		}
 
-		if c.Regex != "" {
-			relabeling = append(relabeling, yaml.MapItem{Key: "regex", Value: c.Regex})
+		if c.Regex != nil {
+			relabeling = append(relabeling, yaml.MapItem{Key: "regex", Value: *c.Regex})
 		}
 
 		if c.Modulus != 0 {
@@ -3096,13 +3110,17 @@ func (cg *ConfigGenerator) generateRemoteWriteConfig(spec monitoringv1.RemoteWri
 			queueConfig = append(queueConfig, yaml.MapItem{Key: "capacity", Value: spec.QueueConfig.Capacity})
 		}
 
+		minShards := defaultQueueMinShards
 		if spec.QueueConfig.MinShards != int(0) {
-			queueConfig = cg.WithMinimumVersion("2.6.0").AppendMapItem(queueConfig, "min_shards", spec.QueueConfig.MinShards)
+			minShards = spec.QueueConfig.MinShards
 		}
+		queueConfig = cg.WithMinimumVersion("2.6.0").AppendMapItem(queueConfig, "min_shards", minShards)
 
+		maxShards := defaultQueueMaxShards
 		if spec.QueueConfig.MaxShards != int(0) {
-			queueConfig = append(queueConfig, yaml.MapItem{Key: "max_shards", Value: spec.QueueConfig.MaxShards})
+			maxShards = spec.QueueConfig.MaxShards
 		}
+		queueConfig = append(queueConfig, yaml.MapItem{Key: "max_shards", Value: maxShards})
 
 		if spec.QueueConfig.MaxSamplesPerSend != int(0) {
 			queueConfig = append(queueConfig, yaml.MapItem{Key: "max_samples_per_send", Value: spec.QueueConfig.MaxSamplesPerSend})
@@ -3116,13 +3134,9 @@ func (cg *ConfigGenerator) generateRemoteWriteConfig(spec monitoringv1.RemoteWri
 			queueConfig = cg.WithMaximumVersion("2.11.0").AppendMapItem(queueConfig, "max_retries", spec.QueueConfig.MaxRetries)
 		}
 
-		if spec.QueueConfig.MinBackoff != nil {
-			queueConfig = append(queueConfig, yaml.MapItem{Key: "min_backoff", Value: string(*spec.QueueConfig.MinBackoff)})
-		}
+		queueConfig = append(queueConfig, yaml.MapItem{Key: "min_backoff", Value: string(ptr.Deref(spec.QueueConfig.MinBackoff, defaultQueueMinBackoff))})
 
-		if spec.QueueConfig.MaxBackoff != nil {
-			queueConfig = append(queueConfig, yaml.MapItem{Key: "max_backoff", Value: string(*spec.QueueConfig.MaxBackoff)})
-		}
+		queueConfig = append(queueConfig, yaml.MapItem{Key: "max_backoff", Value: string(ptr.Deref(spec.QueueConfig.MaxBackoff, defaultQueueMaxBackoff))})
 
 		if spec.QueueConfig.RetryOnRateLimit {
 			queueConfig = cg.WithMinimumVersion("2.26.0").AppendMapItem(queueConfig, "retry_on_http_429", spec.QueueConfig.RetryOnRateLimit)
